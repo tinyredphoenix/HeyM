@@ -1,0 +1,83 @@
+import Foundation
+
+public enum ConnectionState: String, Sendable {
+    case disconnected, connecting, connected
+}
+
+/// Semantic choices, not wire values. A transport must positively identify its
+/// device's available choices before presenting them as writable.
+public enum NoiseMode: String, CaseIterable, Sendable {
+    case off, cancellation, transparency, adaptive
+}
+
+public enum EQPreset: String, CaseIterable, Sendable {
+    case balanced, bass, vocals
+}
+
+public enum Capability: String, CaseIterable, Sendable {
+    case battery, noiseControl, equalizer, gestures, dualConnection
+    case findEarbuds, firmwareInformation, gameMode, inEarDetection, spatialAudio, fitTest
+}
+
+public struct BatteryState: Equatable, Sendable {
+    public let left: Int?
+    public let right: Int?
+    public let chargingCase: Int?
+
+    public init(left: Int? = nil, right: Int? = nil, chargingCase: Int? = nil) {
+        func valid(_ value: Int?) -> Int? { value.flatMap { (0...100).contains($0) ? $0 : nil } }
+        self.left = valid(left)
+        self.right = valid(right)
+        self.chargingCase = valid(chargingCase)
+    }
+}
+
+/// A verified snapshot from an established control session. A discovery result
+/// or an audio connection by itself is not a valid snapshot.
+public struct EarbudSnapshot: Equatable, Sendable {
+    public let deviceName: String?
+    public let battery: BatteryState
+    public let noiseMode: NoiseMode?
+    public let eqPreset: EQPreset?
+    public let capabilities: Set<Capability>
+    public let supportedNoiseModes: Set<NoiseMode>
+    public let supportedEQPresets: Set<EQPreset>
+
+    public init(deviceName: String? = nil, battery: BatteryState = .init(),
+                noiseMode: NoiseMode? = nil, eqPreset: EQPreset? = nil,
+                capabilities: Set<Capability> = [], supportedNoiseModes: Set<NoiseMode> = [],
+                supportedEQPresets: Set<EQPreset> = []) {
+        self.deviceName = deviceName
+        self.battery = capabilities.contains(.battery) ? battery : .init()
+        self.capabilities = capabilities
+        self.supportedNoiseModes = capabilities.contains(.noiseControl) ? supportedNoiseModes : []
+        self.supportedEQPresets = capabilities.contains(.equalizer) ? supportedEQPresets : []
+        self.noiseMode = capabilities.contains(.noiseControl) ? noiseMode : nil
+        self.eqPreset = capabilities.contains(.equalizer) ? eqPreset : nil
+    }
+}
+
+public struct EarbudState: Equatable, Sendable {
+    public internal(set) var connection: ConnectionState = .disconnected
+    public internal(set) var deviceName: String?
+    public internal(set) var battery = BatteryState()
+    public internal(set) var noiseMode: NoiseMode?
+    public internal(set) var eqPreset: EQPreset?
+    public internal(set) var capabilities: Set<Capability> = []
+    public internal(set) var supportedNoiseModes: Set<NoiseMode> = []
+    public internal(set) var supportedEQPresets: Set<EQPreset> = []
+    public internal(set) var lastError: String?
+    public init() {}
+
+    init(verified snapshot: EarbudSnapshot) {
+        self.init()
+        connection = .connected
+        deviceName = snapshot.deviceName
+        battery = snapshot.battery
+        noiseMode = snapshot.noiseMode
+        eqPreset = snapshot.eqPreset
+        capabilities = snapshot.capabilities
+        supportedNoiseModes = snapshot.supportedNoiseModes
+        supportedEQPresets = snapshot.supportedEQPresets
+    }
+}
