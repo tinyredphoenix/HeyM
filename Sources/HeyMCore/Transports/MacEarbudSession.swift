@@ -30,9 +30,10 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func openAndIdentify() async throws -> EarbudSnapshot {
-        guard !closed, channel == nil, let uuid = IOBluetoothSDPUUID(data: Self.serviceBytes) else {
+        guard !closed, channel == nil else {
             throw EarbudTransportError.unavailable
         }
+        let uuid = IOBluetoothSDPUUID(data: Self.serviceBytes)
         let paired = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
         let devices = paired.filter {
             $0.isConnected() && (EarbudDiscoveryName.matches($0.name) || $0.getServiceRecord(for: uuid) != nil)
