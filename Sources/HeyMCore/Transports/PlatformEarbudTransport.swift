@@ -7,14 +7,18 @@ import CoreBluetooth
 @preconcurrency import CoreBluetooth
 #endif
 
-/// Native, foreground, discovery-only adapter for OPPO Enco Air5 Pro.
+/// Native foreground adapter for candidate earbud families in HeyMelody.
 /// The APK includes both Android RFCOMM and GATT APIs. Their presence does not
 /// establish a usable GATT service, characteristic, or control command for
-/// this model on Apple platforms. A name match is not proof of identity.
-/// Never claim a control session or invent a snapshot from a discovery result.
+/// any particular model on Apple platforms. A name match is not proof of identity.
+/// Never invent a snapshot from discovery. Only a validated platform-specific
+/// control transport can report a successful connection.
 @MainActor
 public final class PlatformEarbudTransport: EarbudTransport {
-    #if os(iOS)
+    #if os(macOS)
+    private var macSession: MacEarbudSession?
+    private var actionID: UUID?
+    #elseif os(iOS)
     private var currentScan: IOSDiscovery?
     #endif
 
@@ -27,12 +31,16 @@ public final class PlatformEarbudTransport: EarbudTransport {
         case .denied, .restricted: throw DiscoveryIssue.permissionDenied
         default: break
         }
-        let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
-        if paired.contains(where: { Air5ProName.matches($0.name) }) {
-            // A saved pairing may be present while the earbuds are offline.
-            throw DiscoveryIssue.savedPairing
+        guard actionID == nil else { throw DiscoveryIssue.inProgress }
+        macSession?.close()
+        let session = MacEarbudSession()
+        macSession = session
+        do { return try await onMac { try await $0.openAndIdentify() } }
+        catch {
+            session.close()
+            if macSession === session { macSession = nil }
+            throw error
         }
-        throw DiscoveryIssue.noNamedPairing
         #elseif os(iOS)
         guard currentScan == nil else { throw DiscoveryIssue.inProgress }
         let scan = IOSDiscovery()
@@ -50,51 +58,85 @@ public final class PlatformEarbudTransport: EarbudTransport {
     }
 
     public func refresh() async throws -> EarbudSnapshot {
+        #if os(macOS)
+        return try await onMac { try await $0.refresh() }
+        #else
         throw DiscoveryIssue.noVerifiedControl
+        #endif
     }
 
     public func setNoiseMode(_ mode: NoiseMode) async throws -> EarbudSnapshot {
+        #if os(macOS)
+        return try await onMac { try await $0.setNoise(mode) }
+        #else
         throw DiscoveryIssue.noVerifiedControl
+        #endif
     }
 
     public func setEQPreset(_ preset: EQPreset) async throws -> EarbudSnapshot {
+        #if os(macOS)
+        return try await onMac { try await $0.setEQ(preset) }
+        #else
         throw DiscoveryIssue.noVerifiedControl
+        #endif
     }
 
+    #if os(macOS)
+    private func onMac(_ action: @MainActor (MacEarbudSession) async throws -> EarbudSnapshot) async throws -> EarbudSnapshot {
+        guard let session = macSession else { throw EarbudTransportError.notConnected }
+        guard actionID == nil else { throw DiscoveryIssue.inProgress }
+        let id = UUID()
+        actionID = id
+        defer { if actionID == id { actionID = nil } }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await action(session)
+        } onCancel: {
+            Task { @MainActor in session.close() }
+        }
+    }
+    #endif
+
     public func disconnect() {
-        #if os(iOS)
+        #if os(macOS)
+        macSession?.close()
+        macSession = nil
+        actionID = nil
+        #elseif os(iOS)
         currentScan?.cancel()
         currentScan = nil
         #endif
     }
 }
 
-/// Only advertised, unmodified model labels are accepted. Never use a partial
-/// prefix: e.g. Enco Air5 and Air5 Pro are different models. An owner-renamed
-/// or anonymous device may intentionally not match. Do not persist identifiers.
-enum Air5ProName {
+/// A brand/family hint, not an identity or list of compatible products.
+/// The Android build explicitly names OPPO Enco and OnePlus Buds devices.
+/// A first-match model is never selected automatically for control, and model-
+/// specific settings require separate identification and capability evidence.
+/// Do not persist names or identifiers; renamed devices may not be recognized.
+enum EarbudDiscoveryName {
     static func matches(_ candidate: String?) -> Bool {
-        guard let candidate else { return false }
-        let key = candidate.lowercased().unicodeScalars.filter {
-            !CharacterSet.whitespacesAndNewlines.contains($0) && $0 != "-" && $0 != "_"
-        }.map(String.init).joined()
-        return ["oppoencoair5pro", "encoair5pro",
-                "oppoencoair5prole", "leoppoencoair5pro"].contains(key)
+        guard let candidate, candidate.utf8.count <= 256 else { return false }
+        var label = candidate.lowercased().split(whereSeparator: {
+            $0.isWhitespace || $0 == "-" || $0 == "_"
+        }).joined()
+        if label.hasPrefix("le") { label.removeFirst(2) }
+        // Enco is sometimes advertised without the OPPO prefix.
+        return ["oppoenco", "encoair", "encox", "encofree", "encobuds",
+                "oneplusbuds", "oneplusnordbuds"].contains { stem in
+            label.hasPrefix(stem)
+        }
     }
 }
 
 private enum DiscoveryIssue: Error, LocalizedError {
-    case savedPairing, advertised, noNamedPairing, noAdvertisement, permissionDenied,
+    case advertised, noAdvertisement, permissionDenied,
          bluetoothOff, unsupported, notReady, inProgress, noVerifiedControl
 
     var errorDescription: String? {
         switch self {
-        case .savedPairing:
-            return "Enco Air5 Pro is listed in this Mac’s paired devices. This confirms a saved pairing, not a live controls connection. No settings were read or changed."
         case .advertised:
-            return "Found a nearby Bluetooth advertisement named Enco Air5 Pro. This does not confirm a control connection. No settings were read or changed."
-        case .noNamedPairing:
-            return "No pairing named Enco Air5 Pro was found. Check the name in System Settings > Bluetooth. A renamed pair may not be recognized."
+            return "Found a nearby advertisement matching an OPPO Enco or OnePlus Buds name. This does not confirm a control connection. No settings were read or changed."
         case .noAdvertisement:
             return "No matching Bluetooth advertisement in 10 seconds. Open the case and check Bluetooth settings. Connected, renamed, or non-advertising earbuds may not appear."
         case .permissionDenied:
@@ -168,7 +210,7 @@ private final class IOSDiscovery: NSObject, CBCentralManagerDelegate {
             case .poweredOn:
                 guard !started else { return }
                 started = true
-                // No verified vendor service UUID for this exact model. Brief
+                // No universal, independently verified control-service UUID. Brief
                 // foreground name-only discovery rather than a guessed UUID.
                 central.scanForPeripherals(withServices: nil, options: [
                     CBCentralManagerScanOptionAllowDuplicatesKey: false
@@ -187,7 +229,7 @@ private final class IOSDiscovery: NSObject, CBCentralManagerDelegate {
     nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                                     advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let advertised = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        guard Air5ProName.matches(advertised ?? peripheral.name) else { return }
+        guard EarbudDiscoveryName.matches(advertised ?? peripheral.name) else { return }
         MainActor.assumeIsolated {
             guard central === manager, started, pending != nil else { return }
             finish(DiscoveryIssue.advertised)
