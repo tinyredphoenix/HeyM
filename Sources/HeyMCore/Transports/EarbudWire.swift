@@ -3,13 +3,14 @@ import Foundation
 /// Closed vocabulary for the ordinary controls implemented here; no raw-write
 /// entry point (in particular, no firmware, factory or other diagnostic opcodes).
 enum EarbudRequest: Equatable {
-    case capabilities, productID, readNoise, readEQ
+    case capabilities, productID, battery, readNoise, readEQ
     case air5ProNoise(NoiseMode), air5ProEQ(EQPreset)
 
     var command: UInt16 {
         switch self {
         case .capabilities: return 0x0100
         case .productID: return 0x0103
+        case .battery: return 0x0106
         case .readNoise: return 0x010C
         case .readEQ: return 0x010F
         case .air5ProNoise: return 0x0404
@@ -21,7 +22,7 @@ enum EarbudRequest: Equatable {
         guard sequence != 0xFF else { throw EarbudTransportError.unsupported }
         let bytes: [UInt8]
         switch self {
-        case .capabilities, .productID, .readEQ: bytes = []
+        case .capabilities, .productID, .battery, .readEQ: bytes = []
         case .readNoise: bytes = [1, 1]
         case .air5ProNoise(let mode):
             let mask: UInt16
@@ -130,5 +131,26 @@ enum Air5ProProfile {
         case 2: return .vocals
         default: return nil
         }
+    }
+}
+
+/// Decode a complete successful 0x0106 battery report (without its status
+/// octet). The APK's BatteryInfo splits percent (low 7 bits) and charging
+/// (high bit). Some closed cases report zero or omit a part; show unknown.
+/// Reject malformed structures instead of inventing or retaining stale levels.
+enum EarbudBatteryReport {
+    static func decode(_ bytes: [UInt8]) -> BatteryState? {
+        guard let rawCount = bytes.first else { return nil }
+        let count = Int(rawCount)
+        guard (1...3).contains(count), bytes.count == 1 + count * 2 else { return nil }
+        var seen = Set<UInt8>(), levels: [UInt8: Int] = [:]
+        for index in 0..<count {
+            let part = bytes[1 + index * 2]
+            let level = Int(bytes[2 + index * 2] & 0x7F)
+            guard (1...3).contains(part), seen.insert(part).inserted, level <= 100 else { return nil }
+            if level > 0 { levels[part] = level }
+        }
+        guard !levels.isEmpty else { return nil }
+        return BatteryState(left: levels[1], right: levels[2], chargingCase: levels[3])
     }
 }

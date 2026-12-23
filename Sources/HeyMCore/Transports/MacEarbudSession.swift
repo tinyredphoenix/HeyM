@@ -18,6 +18,7 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var nextSequence: UInt8 = 1
     private var closed = false
     private var identityConfirmed = false
+    private var writableModel = false
     private var bitmap: [UInt8] = []
     private var activeControls: Set<Capability> = []
     private var name: String?
@@ -63,35 +64,44 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         }
         bitmap = capabilities
         let identity = try await transact(.productID)
-        guard Air5ProProfile.product(identity) == Air5ProProfile.productID else {
+        guard let product = Air5ProProfile.product(identity), product != 0, product != 0xFFFFFF else {
             throw LinkIssue.unverifiedModel
         }
         identityConfirmed = true
+        // Battery uses one query schema regardless of the writable profile.
+        // Only confirmed product IDs may interpret or change model-specific settings.
+        writableModel = product == Air5ProProfile.productID
         return try await refresh()
     }
 
     func refresh() async throws -> EarbudSnapshot {
         guard identityConfirmed, !closed else { throw EarbudTransportError.notConnected }
         activeControls = []
-        var noise: NoiseMode?, eq: EQPreset?
-        if Air5ProProfile.hasBit(8, in: bitmap) {
+        var noise: NoiseMode?, eq: EQPreset?, battery: BatteryState?
+        if Air5ProProfile.hasBit(1, in: bitmap) {
+            do { battery = EarbudBatteryReport.decode(try await transact(.battery)) }
+            catch LinkIssue.deviceRejected { /* optional source returned no usable reading */ }
+        }
+        if writableModel && Air5ProProfile.hasBit(8, in: bitmap) {
             do { noise = Air5ProProfile.noise(try await transact(.readNoise)) }
             catch LinkIssue.deviceRejected { /* leave just this feature disabled */ }
         }
-        if Air5ProProfile.hasBit(10, in: bitmap) {
+        if writableModel && Air5ProProfile.hasBit(10, in: bitmap) {
             do { eq = Air5ProProfile.eq(try await transact(.readEQ)) }
             catch LinkIssue.deviceRejected { /* leave just this feature disabled */ }
         }
+        if battery != nil { activeControls.insert(.battery) }
         if noise != nil { activeControls.insert(.noiseControl) }
         if eq != nil { activeControls.insert(.equalizer) }
-        return EarbudSnapshot(deviceName: name, noiseMode: noise, eqPreset: eq,
+        guard writableModel || !activeControls.isEmpty else { throw LinkIssue.unverifiedModel }
+        return EarbudSnapshot(deviceName: name, battery: battery ?? .init(), noiseMode: noise, eqPreset: eq,
                               capabilities: activeControls,
                               supportedNoiseModes: noise == nil ? [] : [.off, .cancellation, .transparency],
                               supportedEQPresets: eq == nil ? [] : [.balanced, .bass, .vocals])
     }
 
     func setNoise(_ value: NoiseMode) async throws -> EarbudSnapshot {
-        guard !closed, identityConfirmed, activeControls.contains(.noiseControl),
+        guard !closed, identityConfirmed, writableModel, activeControls.contains(.noiseControl),
               value != .adaptive else { throw EarbudTransportError.unsupported }
         _ = try await transact(.air5ProNoise(value))
         let readback = try await refresh()
@@ -100,7 +110,7 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func setEQ(_ value: EQPreset) async throws -> EarbudSnapshot {
-        guard !closed, identityConfirmed, activeControls.contains(.equalizer) else {
+        guard !closed, identityConfirmed, writableModel, activeControls.contains(.equalizer) else {
             throw EarbudTransportError.unsupported
         }
         _ = try await transact(.air5ProEQ(value))
@@ -145,6 +155,7 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         guard !closed else { return }
         closed = true
         identityConfirmed = false
+        writableModel = false
         activeControls = []
         timer?.cancel(); timer = nil
         let opening = openResult, waiting = reply

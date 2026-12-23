@@ -3,8 +3,6 @@ import Foundation
 #if os(macOS)
 import IOBluetooth
 import CoreBluetooth
-#elseif os(iOS)
-@preconcurrency import CoreBluetooth
 #endif
 
 /// Native foreground adapter for candidate earbud families in HeyMelody.
@@ -19,7 +17,7 @@ public final class PlatformEarbudTransport: EarbudTransport {
     private var macSession: MacEarbudSession?
     private var actionID: UUID?
     #elseif os(iOS)
-    private var currentScan: IOSDiscovery?
+    private var currentScan: IOSGattInspection?
     #endif
 
     public init() {}
@@ -43,7 +41,7 @@ public final class PlatformEarbudTransport: EarbudTransport {
         }
         #elseif os(iOS)
         guard currentScan == nil else { throw DiscoveryIssue.inProgress }
-        let scan = IOSDiscovery()
+        let scan = IOSGattInspection()
         currentScan = scan
         defer { if currentScan === scan { currentScan = nil } }
         return try await withTaskCancellationHandler {
@@ -130,110 +128,14 @@ enum EarbudDiscoveryName {
 }
 
 private enum DiscoveryIssue: Error, LocalizedError {
-    case advertised, noAdvertisement, permissionDenied,
-         bluetoothOff, unsupported, notReady, inProgress, noVerifiedControl
+    case permissionDenied, unsupported, inProgress, noVerifiedControl
 
     var errorDescription: String? {
         switch self {
-        case .advertised:
-            return "Found a nearby advertisement matching an OPPO Enco or OnePlus Buds name. This does not confirm a control connection. No settings were read or changed."
-        case .noAdvertisement:
-            return "No matching Bluetooth advertisement in 10 seconds. Open the case and check Bluetooth settings. Connected, renamed, or non-advertising earbuds may not appear."
-        case .permissionDenied:
-            return "Bluetooth access is not allowed. Check Privacy & Security > Bluetooth in Settings."
-        case .bluetoothOff:
-            return "Bluetooth is off. Turn it on and try again."
-        case .unsupported:
-            return "Bluetooth discovery is unavailable on this device."
-        case .notReady:
-            return "Bluetooth did not become ready. Check Bluetooth settings and try again."
-        case .inProgress:
-            return "Discovery is already running."
-        case .noVerifiedControl:
-            return "A control connection to these earbuds has not been verified. No settings were changed."
+        case .permissionDenied: return "Bluetooth access is not allowed. Check Privacy & Security > Bluetooth in Settings."
+        case .unsupported: return "Bluetooth discovery is unavailable on this device."
+        case .inProgress: return "A Bluetooth operation is already running."
+        case .noVerifiedControl: return "A control connection to these earbuds has not been verified. No settings were changed."
         }
     }
 }
-
-#if os(iOS)
-/// Each request gets its own manager and continuation. Cancellation or a late
-/// callback from a previous request cannot change the outcome of the next.
-/// No GATT connection, device enumeration in the UI, background work, logging,
-/// or persistence. Nearby non-matching names are discarded immediately.
-@MainActor
-private final class IOSDiscovery: NSObject, CBCentralManagerDelegate {
-    private var manager: CBCentralManager?
-    private var pending: CheckedContinuation<EarbudSnapshot, Error>?
-    private var timer: Task<Void, Never>?
-    private var started = false
-
-    func run() async throws -> EarbudSnapshot {
-        try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            pending = continuation
-            manager = CBCentralManager(delegate: self, queue: .main, options: [
-                CBCentralManagerOptionShowPowerAlertKey: false
-            ])
-            scheduleTimeout(.notReady)
-        }
-    }
-
-    func cancel() { finish(CancellationError()) }
-
-    private func scheduleTimeout(_ issue: DiscoveryIssue) {
-        timer?.cancel()
-        timer = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 10_000_000_000) }
-            catch { return }
-            self?.finish(issue)
-        }
-    }
-
-    private func finish(_ issue: Error) {
-        guard let continuation = pending else { return }
-        pending = nil
-        timer?.cancel()
-        timer = nil
-        if let manager {
-            manager.delegate = nil
-            if manager.isScanning { manager.stopScan() }
-        }
-        manager = nil
-        continuation.resume(throwing: issue)
-    }
-
-    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        // Apple's delegate queue above is explicitly DispatchQueue.main.
-        MainActor.assumeIsolated {
-            guard central === manager, pending != nil else { return }
-            switch central.state {
-            case .poweredOn:
-                guard !started else { return }
-                started = true
-                // No universal, independently verified control-service UUID. Brief
-                // foreground name-only discovery rather than a guessed UUID.
-                central.scanForPeripherals(withServices: nil, options: [
-                    CBCentralManagerScanOptionAllowDuplicatesKey: false
-                ])
-                scheduleTimeout(.noAdvertisement)
-            case .unauthorized: finish(DiscoveryIssue.permissionDenied)
-            case .poweredOff: finish(DiscoveryIssue.bluetoothOff)
-            case .unsupported: finish(DiscoveryIssue.unsupported)
-            case .unknown, .resetting:
-                if started { finish(DiscoveryIssue.notReady) }
-            @unknown default: finish(DiscoveryIssue.notReady)
-            }
-        }
-    }
-
-    nonisolated func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                                    advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let advertised = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        guard EarbudDiscoveryName.matches(advertised ?? peripheral.name) else { return }
-        MainActor.assumeIsolated {
-            guard central === manager, started, pending != nil else { return }
-            finish(DiscoveryIssue.advertised)
-        }
-    }
-}
-#endif
