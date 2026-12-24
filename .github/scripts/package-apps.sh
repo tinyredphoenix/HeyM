@@ -17,8 +17,8 @@ ios="$src/Release-iphoneos/HeyM.app"
 validate "$mac/Contents/Info.plist" MacOSX
 validate "$sim/Info.plist" iPhoneSimulator
 validate "$ios/Info.plist" iPhoneOS
-lipo -verify_arch arm64 x86_64 "$mac/Contents/MacOS/HeyM"
-lipo -verify_arch arm64 "$ios/HeyM"
+lipo "$mac/Contents/MacOS/HeyM" -verify_arch arm64 x86_64
+lipo "$ios/HeyM" -verify_arch arm64
 # The app embeds no dynamic frameworks. An ad-hoc signature checks bundle
 # integrity on the runner; it is not a Developer ID signature or notarization.
 codesign --force --sign - --timestamp=none "$mac"
