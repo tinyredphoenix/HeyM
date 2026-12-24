@@ -24,11 +24,20 @@ public struct BatteryState: Equatable, Sendable {
     public let right: Int?
     public let chargingCase: Int?
 
-    public init(left: Int? = nil, right: Int? = nil, chargingCase: Int? = nil) {
+    /// nil is unknown, not an assertion that the part is not charging.
+    public let leftCharging: Bool?
+    public let rightCharging: Bool?
+    public let caseCharging: Bool?
+
+    public init(left: Int? = nil, right: Int? = nil, chargingCase: Int? = nil,
+                leftCharging: Bool? = nil, rightCharging: Bool? = nil, caseCharging: Bool? = nil) {
         func valid(_ value: Int?) -> Int? { value.flatMap { (0...100).contains($0) ? $0 : nil } }
         self.left = valid(left)
         self.right = valid(right)
         self.chargingCase = valid(chargingCase)
+        self.leftCharging = self.left == nil ? nil : leftCharging
+        self.rightCharging = self.right == nil ? nil : rightCharging
+        self.caseCharging = self.chargingCase == nil ? nil : caseCharging
     }
 }
 
@@ -66,6 +75,8 @@ public struct EarbudState: Equatable, Sendable {
     public internal(set) var capabilities: Set<Capability> = []
     public internal(set) var supportedNoiseModes: Set<NoiseMode> = []
     public internal(set) var supportedEQPresets: Set<EQPreset> = []
+    /// Timestamped, read-only result; never grants permissions or implies a live link.
+    public internal(set) var inspection: EarbudInspection?
     public internal(set) var lastError: String?
     public init() {}
 

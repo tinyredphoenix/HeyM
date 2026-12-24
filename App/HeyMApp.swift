@@ -5,15 +5,19 @@ import HeyMCore
 @MainActor
 struct HeyMApp: App {
     // There is a single owner for the transport, its session and all device state.
-    // Opening a second window must not start another Bluetooth scan.
     @StateObject private var store = EarbudStore(transport: PlatformEarbudTransport(), timeoutNanoseconds: 24_000_000_000)
 
     var body: some Scene {
-        WindowGroup {
+        #if os(macOS)
+        // A single pair has one control session; avoid competing windows for it.
+        Window("HeyM", id: "earbuds") {
             ContentView(store: store)
-                #if os(macOS)
-                .frame(minWidth: 360, idealWidth: 440, minHeight: 440)
-                #endif
+                .frame(minWidth: 360, minHeight: 440)
         }
+        .defaultSize(width: 480, height: 600)
+        .windowResizability(.contentMinSize)
+        #else
+        WindowGroup { ContentView(store: store) }
+        #endif
     }
 }

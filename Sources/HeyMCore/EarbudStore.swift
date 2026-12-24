@@ -8,6 +8,11 @@ public final class EarbudStore: ObservableObject {
     private let timeoutNanoseconds: UInt64
     private var pending: Pending?
 
+    private enum Outcome {
+        case live(EarbudSnapshot)
+        case inspection(EarbudInspection)
+    }
+
     private enum Request {
         case connect, refresh, noise(NoiseMode), eq(EQPreset)
     }
@@ -30,6 +35,16 @@ public final class EarbudStore: ObservableObject {
     public init(transport: any EarbudTransport, timeoutNanoseconds: UInt64 = 8_000_000_000) {
         self.transport = transport
         self.timeoutNanoseconds = min(max(timeoutNanoseconds, 1_000_000), 60_000_000_000)
+        (transport as? any EarbudSessionMonitoring)?.onInvalidation = { [weak self] error in
+            guard let self else { return }
+            if let current = self.pending {
+                self.finish(current.id, .failure(error))
+            } else if self.state.connection == .connected {
+                var empty = EarbudState()
+                empty.lastError = error.localizedDescription
+                self.state = empty
+            }
+        }
     }
 
     public func connect() async {
@@ -93,19 +108,27 @@ public final class EarbudStore: ObservableObject {
                 guard !Task.isCancelled else { continuation.resume(); return }
                 let active = Pending(id, request, continuation)
                 pending = active
-                if case .connect = request { state.connection = .connecting }
+                if case .connect = request {
+                    state = EarbudState()
+                    state.connection = .connecting
+                }
                 state.lastError = nil
                 active.worker = Task { @MainActor [weak self, transport] in
                     guard !Task.isCancelled else { return }
                     do {
-                        let snapshot: EarbudSnapshot
+                        let outcome: Outcome
                         switch request {
-                        case .connect: snapshot = try await transport.connect()
-                        case .refresh: snapshot = try await transport.refresh()
-                        case .noise(let value): snapshot = try await transport.setNoiseMode(value)
-                        case .eq(let value): snapshot = try await transport.setEQPreset(value)
+                        case .connect:
+                            if let inspector = transport as? any EarbudInspectionTransport {
+                                outcome = .inspection(try await inspector.inspect())
+                            } else {
+                                outcome = .live(try await transport.connect())
+                            }
+                        case .refresh: outcome = .live(try await transport.refresh())
+                        case .noise(let value): outcome = .live(try await transport.setNoiseMode(value))
+                        case .eq(let value): outcome = .live(try await transport.setEQPreset(value))
                         }
-                        self?.finish(id, .success(snapshot))
+                        self?.finish(id, .success(outcome))
                     } catch {
                         self?.finish(id, .failure(error))
                     }
@@ -121,13 +144,17 @@ public final class EarbudStore: ObservableObject {
         })
     }
 
-    private func finish(_ id: UUID, _ result: Result<EarbudSnapshot, Error>) {
+    private func finish(_ id: UUID, _ result: Result<Outcome, Error>) {
         guard let active = pending, active.id == id else { return }
         pending = nil
         active.worker?.cancel()
         active.timeout?.cancel()
         switch result {
-        case .success(let snapshot):
+        case .success(.inspection(let report)):
+            var observed = EarbudState()
+            observed.inspection = report
+            state = observed
+        case .success(.live(let snapshot)):
             var latest = EarbudState(verified: snapshot)
             switch active.request {
             case .noise(let expected) where snapshot.noiseMode != expected:

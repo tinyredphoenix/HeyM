@@ -13,6 +13,9 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private static let batteryService = CBUUID(string: "180F")
     private static let batteryLevel = CBUUID(string: "2A19")
 
+    private static let deviceInformation = CBUUID(string: "180A")
+    private static let firmware = CBUUID(string: "2A26")
+
     private struct Report: LocalizedError {
         let text: String
         var errorDescription: String? { text }
@@ -20,17 +23,20 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     private var manager: CBCentralManager?
     private var peripheral: CBPeripheral?
-    private var pending: CheckedContinuation<EarbudSnapshot, Error>?
+    private var pending: CheckedContinuation<EarbudInspection, Error>?
     private var timer: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var started = false
     private var pendingServices: Set<CBUUID> = []
     private var batteryCharacteristic: CBCharacteristic?
-    private var batteryPercent: UInt8?
-    private var vendorReport: String?
+    private var firmwareCharacteristic: CBCharacteristic?
+    private var pendingReads: Set<CBUUID> = []
+    private var batteryPercent: Int?
+    private var firmwareRevision: String?
+    private var vendorReport: EarbudInspection.ControlService = .notChecked
     private var foundServices = false
 
-    func run() async throws -> EarbudSnapshot {
+    func run() async throws -> EarbudInspection {
         try Task.checkCancellation()
         guard manager == nil, pending == nil else { throw Report(text: "A Bluetooth check is already running.") }
         return try await withCheckedThrowingContinuation { continuation in
@@ -52,7 +58,9 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     func cancel() { finish(CancellationError()) }
 
-    private func finish(_ error: Error) {
+    private func finish(_ error: Error) { complete(.failure(error)) }
+
+    private func complete(_ result: Result<EarbudInspection, Error>) {
         guard let continuation = pending else { return }
         pending = nil
         timer?.cancel(); timer = nil
@@ -73,8 +81,11 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
         pendingServices.removeAll()
         batteryCharacteristic = nil
         batteryPercent = nil
-        vendorReport = nil
-        continuation.resume(throwing: error)
+        firmwareCharacteristic = nil
+        pendingReads.removeAll()
+        firmwareRevision = nil
+        vendorReport = .notChecked
+        continuation.resume(with: result)
     }
 
     private func inspectSystemConnection(_ central: CBCentralManager) -> Bool {
@@ -108,21 +119,16 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
     }
 
     private func reportInspection() {
-        var lines = [vendorReport ?? "The earbud control service could not be fully checked."]
-        if let batteryPercent {
-            lines.append("Reported battery: \(batteryPercent)%. The device does not identify an individual earbud or case in this reading.")
-        }
-        lines.append("No earbud settings were changed.")
-        finish(Report(text: lines.joined(separator: " ")))
+        complete(.success(.init(deviceName: peripheral?.name, controlService: vendorReport,
+                                batteryPercent: batteryPercent, firmwareRevision: firmwareRevision)))
     }
 
-    private func readBatteryOrFinish(_ target: CBPeripheral) {
+    private func readMetadataOrFinish(_ target: CBPeripheral) {
         guard pendingServices.isEmpty else { return }
-        if let characteristic = batteryCharacteristic {
-            target.readValue(for: characteristic)
-        } else {
-            reportInspection()
-        }
+        let readable = [batteryCharacteristic, firmwareCharacteristic].compactMap { $0 }
+        guard !readable.isEmpty else { reportInspection(); return }
+        pendingReads = Set(readable.map { $0.uuid })
+        for characteristic in readable { target.readValue(for: characteristic) }
     }
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -156,7 +162,7 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
     nonisolated func centralManager(_ central: CBCentralManager, didConnect target: CBPeripheral) {
         MainActor.assumeIsolated {
             guard manager === central, peripheral === target, pending != nil else { return }
-            target.discoverServices([Self.vendor, Self.batteryService])
+            target.discoverServices([Self.vendor, Self.batteryService, Self.deviceInformation])
         }
     }
 
@@ -185,20 +191,23 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
             let services = target.services ?? []
             let vendorServices = services.filter { $0.uuid == Self.vendor }
             let batteries = services.filter { $0.uuid == Self.batteryService }
+            let information = services.filter { $0.uuid == Self.deviceInformation }
             if vendorServices.count == 1 {
                 pendingServices.insert(Self.vendor)
             } else {
-                vendorReport = vendorServices.isEmpty
-                    ? "The default earbud control service was not visible on this connection."
-                    : "More than one earbud control service was found; none was selected."
+                vendorReport = vendorServices.isEmpty ? .notVisible : .ambiguous
             }
             if batteries.count == 1 { pendingServices.insert(Self.batteryService) }
+            if information.count == 1 { pendingServices.insert(Self.deviceInformation) }
             guard !pendingServices.isEmpty else { reportInspection(); return }
             if vendorServices.count == 1 {
                 target.discoverCharacteristics([Self.outgoing, Self.incoming], for: vendorServices[0])
             }
             if batteries.count == 1 {
                 target.discoverCharacteristics([Self.batteryLevel], for: batteries[0])
+            }
+            if information.count == 1 {
+                target.discoverCharacteristics([Self.firmware], for: information[0])
             }
         }
     }
@@ -213,24 +222,31 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
                 let updates = characteristics.filter { $0.uuid == Self.incoming }
                 let outputOK = commands.count == 1 && !commands[0].properties.intersection([.write, .writeWithoutResponse]).isEmpty
                 let inputOK = updates.count == 1 && !updates[0].properties.intersection([.notify, .indicate]).isEmpty
-                vendorReport = outputOK && inputOK
-                    ? "The earbuds expose the expected Bluetooth command and update channels. Settings control has not been verified."
-                    : "The earbud control service is present, but the expected channels were not confirmed."
+                vendorReport = outputOK && inputOK ? .channelsPresent : .incomplete
             } else if service.uuid == Self.batteryService {
                 let levels = characteristics.filter { $0.uuid == Self.batteryLevel && $0.properties.contains(.read) }
                 if levels.count == 1 { batteryCharacteristic = levels[0] }
+            } else if service.uuid == Self.deviceInformation {
+                let revisions = characteristics.filter { $0.uuid == Self.firmware && $0.properties.contains(.read) }
+                if revisions.count == 1 { firmwareCharacteristic = revisions[0] }
             }
-            readBatteryOrFinish(target)
+            readMetadataOrFinish(target)
         }
     }
 
     nonisolated func peripheral(_ target: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         MainActor.assumeIsolated {
-            guard peripheral === target, pending != nil, batteryCharacteristic === characteristic else { return }
-            // Bluetooth SIG Battery Level: one unsigned percent, not a per-ear reading.
-            if error == nil, let data = characteristic.value, data.count == 1,
-               let value = data.first, value <= 100 { batteryPercent = value }
-            reportInspection()
+            guard peripheral === target, pending != nil,
+                  batteryCharacteristic === characteristic || firmwareCharacteristic === characteristic,
+                  pendingReads.remove(characteristic.uuid) != nil else { return }
+            if error == nil {
+                if batteryCharacteristic === characteristic {
+                    batteryPercent = InspectionReading.battery(characteristic.value)
+                } else {
+                    firmwareRevision = InspectionReading.firmware(characteristic.value)
+                }
+            }
+            if pendingReads.isEmpty { reportInspection() }
         }
     }
 }

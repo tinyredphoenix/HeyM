@@ -7,15 +7,16 @@ import XCTest
 final class EarbudBatteryReportTests: XCTestCase {
     func testPartCodesAreNotPositionalAndChargingBitIsNotPercentage() throws {
         let result = try XCTUnwrap(EarbudBatteryReport.decode([3, 3, 0xE4, 1, 0x81, 2, 63]))
-        XCTAssertEqual(result, BatteryState(left: 1, right: 63, chargingCase: 100))
-        XCTAssertEqual(EarbudBatteryReport.decode([1, 2, 100]), BatteryState(right: 100))
-        XCTAssertEqual(EarbudBatteryReport.decode([1, 3, 1]), BatteryState(chargingCase: 1))
+        XCTAssertEqual(result, BatteryState(left: 1, right: 63, chargingCase: 100,
+                                            leftCharging: true, rightCharging: false, caseCharging: true))
+        XCTAssertEqual(EarbudBatteryReport.decode([1, 2, 100]), BatteryState(right: 100, rightCharging: false))
+        XCTAssertEqual(EarbudBatteryReport.decode([1, 3, 1]), BatteryState(chargingCase: 1, caseCharging: false))
     }
 
     func testUnavailableCaseIsUnknownWithoutDiscardingKnownBuds() throws {
         for zero: UInt8 in [0x00, 0x80] {
             let result = try XCTUnwrap(EarbudBatteryReport.decode([3, 1, 99, 2, 1, 3, zero]))
-            XCTAssertEqual(result, .init(left: 99, right: 1))
+            XCTAssertEqual(result, .init(left: 99, right: 1, leftCharging: false, rightCharging: false))
         }
     }
 
@@ -53,10 +54,11 @@ final class EarbudBatteryReportTests: XCTestCase {
         t.next = try XCTUnwrap(EarbudBatteryReport.decode([3, 1, 67, 2, 54, 3, 42]))
         let store = EarbudStore(transport: t)
         await store.connect()
-        XCTAssertEqual(store.state.battery, .init(left: 67, right: 54, chargingCase: 42))
+        XCTAssertEqual(store.state.battery, .init(left: 67, right: 54, chargingCase: 42,
+                                                  leftCharging: false, rightCharging: false, caseCharging: false))
         t.next = try XCTUnwrap(EarbudBatteryReport.decode([1, 2, 53]))
         await store.refresh()
-        XCTAssertEqual(store.state.battery, .init(right: 53))
+        XCTAssertEqual(store.state.battery, .init(right: 53, rightCharging: false))
         XCTAssertEqual(store.state.capabilities, [.battery])
         XCTAssertTrue(store.state.supportedNoiseModes.isEmpty)
         XCTAssertTrue(store.state.supportedEQPresets.isEmpty)

@@ -16,6 +16,7 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var timer: Task<Void, Never>?
     private var decoder = EarbudFrameDecoder()
     private var nextSequence: UInt8 = 1
+    var onUnexpectedClose: (@MainActor (Error) -> Void)?
     private var closed = false
     private var identityConfirmed = false
     private var writableModel = false
@@ -169,6 +170,9 @@ final class MacEarbudSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         outbound.removeAll()
         opening?.resume(throwing: error)
         waiting?.completion.resume(throwing: error)
+        let notify = onUnexpectedClose
+        onUnexpectedClose = nil
+        if !(error is CancellationError) { notify?(error) }
     }
 
     private func received(_ chunk: Data) {

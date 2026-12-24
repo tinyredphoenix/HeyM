@@ -143,14 +143,18 @@ enum EarbudBatteryReport {
         guard let rawCount = bytes.first else { return nil }
         let count = Int(rawCount)
         guard (1...3).contains(count), bytes.count == 1 + count * 2 else { return nil }
-        var seen = Set<UInt8>(), levels: [UInt8: Int] = [:]
+        var seen = Set<UInt8>(), levels: [UInt8: Int] = [:], charging: [UInt8: Bool] = [:]
         for index in 0..<count {
             let part = bytes[1 + index * 2]
             let level = Int(bytes[2 + index * 2] & 0x7F)
             guard (1...3).contains(part), seen.insert(part).inserted, level <= 100 else { return nil }
-            if level > 0 { levels[part] = level }
+            if level > 0 {
+                levels[part] = level
+                charging[part] = (bytes[2 + index * 2] & 0x80) != 0
+            }
         }
         guard !levels.isEmpty else { return nil }
-        return BatteryState(left: levels[1], right: levels[2], chargingCase: levels[3])
+        return BatteryState(left: levels[1], right: levels[2], chargingCase: levels[3],
+                            leftCharging: charging[1], rightCharging: charging[2], caseCharging: charging[3])
     }
 }

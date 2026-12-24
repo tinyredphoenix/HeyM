@@ -14,6 +14,7 @@ import CoreBluetooth
 @MainActor
 public final class PlatformEarbudTransport: EarbudTransport {
     #if os(macOS)
+    var onInvalidation: (@MainActor (Error) -> Void)?
     private var macSession: MacEarbudSession?
     private var actionID: UUID?
     #elseif os(iOS)
@@ -33,6 +34,11 @@ public final class PlatformEarbudTransport: EarbudTransport {
         macSession?.close()
         let session = MacEarbudSession()
         macSession = session
+        session.onUnexpectedClose = { [weak self, weak session] error in
+            guard let self, let session, self.macSession === session else { return }
+            self.macSession = nil
+            self.onInvalidation?(error)
+        }
         do { return try await onMac { try await $0.openAndIdentify() } }
         catch {
             session.close()
@@ -40,16 +46,7 @@ public final class PlatformEarbudTransport: EarbudTransport {
             throw error
         }
         #elseif os(iOS)
-        guard currentScan == nil else { throw DiscoveryIssue.inProgress }
-        let scan = IOSGattInspection()
-        currentScan = scan
-        defer { if currentScan === scan { currentScan = nil } }
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await scan.run()
-        } onCancel: {
-            Task { @MainActor in scan.cancel() }
-        }
+        throw DiscoveryIssue.noVerifiedControl // iOS uses the separate read-only inspection entry point.
         #else
         throw DiscoveryIssue.unsupported
         #endif
@@ -106,6 +103,26 @@ public final class PlatformEarbudTransport: EarbudTransport {
         #endif
     }
 }
+
+#if os(macOS)
+extension PlatformEarbudTransport: EarbudSessionMonitoring {}
+#elseif os(iOS)
+extension PlatformEarbudTransport: EarbudInspectionTransport {
+    func inspect() async throws -> EarbudInspection {
+        try Task.checkCancellation()
+        guard currentScan == nil else { throw DiscoveryIssue.inProgress }
+        let scan = IOSGattInspection()
+        currentScan = scan
+        defer { if currentScan === scan { currentScan = nil } }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await scan.run()
+        } onCancel: {
+            Task { @MainActor in scan.cancel() }
+        }
+    }
+}
+#endif
 
 /// A brand/family hint, not an identity or list of compatible products.
 /// The Android build explicitly names OPPO Enco and OnePlus Buds devices.

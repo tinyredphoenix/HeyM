@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       CACHE_BASE: ${{ github.workspace }}/.ci/cache
@@ -38,6 +38,7 @@ jobs:
           key: heym-v1-${{ runner.os }}-${{ steps.toolchain.outputs.signature }}-${{ hashFiles('Package.swift', 'Package.resolved', 'HeyM.xcodeproj/project.pbxproj') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             heym-v1-${{ runner.os }}-${{ steps.toolchain.outputs.signature }}-${{ hashFiles('Package.swift', 'Package.resolved', 'HeyM.xcodeproj/project.pbxproj') }}-
+            heym-v1-${{ runner.os }}-${{ steps.toolchain.outputs.signature }}-
       - name: Test shared core
         run: |
           mkdir -p "$CACHE_BASE/SwiftModules"
@@ -47,16 +48,17 @@ jobs:
         run: |
           set -euo pipefail
           for destination in 'generic/platform=macOS' 'generic/platform=iOS Simulator' 'generic/platform=iOS'; do
+            platform_options=(ONLY_ACTIVE_ARCH=NO)
+            if [[ "$destination" == 'generic/platform=macOS' ]]; then
+              platform_options+=('ARCHS=arm64 x86_64')
+            fi
             xcodebuild -project HeyM.xcodeproj -scheme HeyM -configuration Release \
-              -destination "$destination" -derivedDataPath .ci/DerivedData \
+              -destination "$destination" -derivedDataPath .ci/DerivedData "${platform_options[@]}" \
               "CLANG_MODULE_CACHE_PATH=$CACHE_BASE/XcodeModules" \
               "COMPILATION_CACHE_CAS_PATH=$CACHE_BASE/XcodeCAS" \
               COMPILATION_CACHE_ENABLE_CACHING=YES CODE_SIGNING_ALLOWED=NO build
           done
-          mkdir -p .ci/artifacts
-          for entry in 'Release:macOS' 'Release-iphonesimulator:iOS-Simulator' 'Release-iphoneos:iOS-Unsigned'; do
-            ditto -c -k --keepParent ".ci/DerivedData/Build/Products/${entry%:*}/HeyM.app" ".ci/artifacts/HeyM-${entry#*:}.zip"
-          done
+          bash .github/scripts/package-apps.sh
       # Do not save untrusted PR state in default-branch caches. Caches are
       # immutable; every run/attempt gets a fresh key in a toolchain namespace.
       # Cache module/CAS entries, not final products or the build dependency DB.
@@ -69,12 +71,60 @@ jobs:
             .ci/cache
             .ci/spm/repositories
           key: ${{ steps.restore.outputs.cache-primary-key }}
-      - name: Publish development build artifacts
-        if: success()
+      - name: Launch packaged Mac and iPhone Simulator apps
+        shell: bash
+        timeout-minutes: 14
+        run: bash .github/scripts/smoke-apps.sh
+      - name: Upload HeyM-macOS-development
+        id: mac
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: HeyM-development-${{ github.run_number }}-${{ github.run_attempt }}
-          path: .ci/artifacts/*.zip
-          include-hidden-files: true # .ci is hidden; only the three explicit app ZIPs match.
-          retention-days: 7
+          name: HeyM-macOS-development-${{ github.run_number }}-${{ github.run_attempt }}
+          path: .ci/packages/mac/*
+          include-hidden-files: true
+          retention-days: 30
           if-no-files-found: error
+      - name: Upload HeyM-iOS-Simulator
+        id: sim
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HeyM-iOS-Simulator-${{ github.run_number }}-${{ github.run_attempt }}
+          path: .ci/packages/simulator/*
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload HeyM-iPhone-UNSIGNED
+        id: device
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HeyM-iPhone-UNSIGNED-${{ github.run_number }}-${{ github.run_attempt }}
+          path: .ci/packages/device/*
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload HeyM-iPhone-Simulator-screenshots
+        id: previews
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HeyM-iPhone-Simulator-screenshots-${{ github.run_number }}-${{ github.run_attempt }}
+          path: .ci/screenshots/*.png
+          include-hidden-files: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Add verified download links to the run summary
+        shell: bash
+        env:
+          MAC: ${{ steps.mac.outputs.artifact-url }}
+          SIM: ${{ steps.sim.outputs.artifact-url }}
+          DEVICE: ${{ steps.device.outputs.artifact-url }}
+          PREVIEWS: ${{ steps.previews.outputs.artifact-url }}
+        run: |
+          {
+            echo '### HeyM development downloads'
+            echo "Source: \`$GITHUB_SHA\`. Sign in to GitHub to download:"
+            echo "- [Mac · universal development app]($MAC) (ad-hoc signed; not notarized)"
+            echo "- [iOS Simulator · app]($SIM) and [iPhone simulator screenshots]($PREVIEWS)"
+            echo "- [iPhone · unsigned IPA and device app]($DEVICE) (requires signing and provisioning)"
+            echo
+            echo "Shared tests, platform builds and launch smoke checks passed. No physical earbuds or iPhone were tested."
+          } >> "$GITHUB_STEP_SUMMARY"
