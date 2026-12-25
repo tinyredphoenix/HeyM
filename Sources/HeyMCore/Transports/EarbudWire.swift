@@ -5,6 +5,7 @@ import Foundation
 enum EarbudRequest: Equatable {
     case capabilities, productID, battery, readNoise, readEQ
     case air5ProNoise(NoiseMode), air5ProEQ(EQPreset)
+    case readGestures, iOSNoise(IOSAir5ProNoise)
 
     var command: UInt16 {
         switch self {
@@ -13,6 +14,8 @@ enum EarbudRequest: Equatable {
         case .battery: return 0x0106
         case .readNoise: return 0x010C
         case .readEQ: return 0x010F
+        case .readGestures: return 0x0108
+        case .iOSNoise: return 0x0404
         case .air5ProNoise: return 0x0404
         case .air5ProEQ: return 0x0406
         }
@@ -22,7 +25,8 @@ enum EarbudRequest: Equatable {
         guard sequence != 0xFF else { throw EarbudTransportError.unsupported }
         let bytes: [UInt8]
         switch self {
-        case .capabilities, .productID, .battery, .readEQ: bytes = []
+        case .capabilities, .productID, .battery, .readEQ, .readGestures: bytes = []
+        case .iOSNoise(let value): bytes = value.payload
         case .readNoise: bytes = [1, 1]
         case .air5ProNoise(let mode):
             let mask: UInt16

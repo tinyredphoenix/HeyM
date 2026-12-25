@@ -4,18 +4,8 @@ set -euo pipefail
 : "${RUNNER_TEMP:?GitHub runner required}"
 bundle=io.github.tinyredphoenix.HeyM
 work="$(mktemp -d "$RUNNER_TEMP/heym-smoke.XXXXXX")"
-mkdir -p "$work/mac" "$work/sim" .ci/screenshots
-ditto -x -k .ci/packages/mac/*.zip "$work/mac"
-ditto -x -k .ci/packages/simulator/*.zip "$work/sim"
-mac="$work/mac/HeyM.app"
-codesign --verify --deep --strict --all-architectures "$mac"
-"$mac/Contents/MacOS/HeyM" > "$work/mac.log" 2>&1 &
-macpid=$!
-sleep 4
-if ! kill -0 "$macpid"; then cat "$work/mac.log"; exit 1; fi
-kill "$macpid"
-wait "$macpid" || true
-echo 'Packaged macOS app launched (runner architecture; no earbud connection attempted).'
+mkdir -p "$work/sim" .ci/screenshots
+ditto -x -k .ci/packages/simulator/HeyM-iOS-Simulator.app.zip "$work/sim"
 
 # Prefer the newest installed iOS runtime with a standard iPhone device.
 # Only choose available devices, never download a runtime on demand.

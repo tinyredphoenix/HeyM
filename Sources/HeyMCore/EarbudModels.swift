@@ -51,11 +51,16 @@ public struct EarbudSnapshot: Equatable, Sendable {
     public let capabilities: Set<Capability>
     public let supportedNoiseModes: Set<NoiseMode>
     public let supportedEQPresets: Set<EQPreset>
+    public let noiseStrength: ANCStrength?
+    public let supportedNoiseStrengths: Set<ANCStrength>
+    public let gestureAssignments: [EarbudGestureAssignment]
 
     public init(deviceName: String? = nil, battery: BatteryState = .init(),
                 noiseMode: NoiseMode? = nil, eqPreset: EQPreset? = nil,
                 capabilities: Set<Capability> = [], supportedNoiseModes: Set<NoiseMode> = [],
-                supportedEQPresets: Set<EQPreset> = []) {
+                supportedEQPresets: Set<EQPreset> = [],
+                noiseStrength: ANCStrength? = nil, supportedNoiseStrengths: Set<ANCStrength> = [],
+                gestureAssignments: [EarbudGestureAssignment] = []) {
         self.deviceName = deviceName
         self.battery = capabilities.contains(.battery) ? battery : .init()
         self.capabilities = capabilities
@@ -63,6 +68,9 @@ public struct EarbudSnapshot: Equatable, Sendable {
         self.supportedEQPresets = capabilities.contains(.equalizer) ? supportedEQPresets : []
         self.noiseMode = capabilities.contains(.noiseControl) ? noiseMode : nil
         self.eqPreset = capabilities.contains(.equalizer) ? eqPreset : nil
+        self.noiseStrength = self.noiseMode == .cancellation ? noiseStrength : nil
+        self.supportedNoiseStrengths = capabilities.contains(.noiseControl) ? supportedNoiseStrengths : []
+        self.gestureAssignments = gestureAssignments
     }
 }
 
@@ -75,6 +83,9 @@ public struct EarbudState: Equatable, Sendable {
     public internal(set) var capabilities: Set<Capability> = []
     public internal(set) var supportedNoiseModes: Set<NoiseMode> = []
     public internal(set) var supportedEQPresets: Set<EQPreset> = []
+    public internal(set) var noiseStrength: ANCStrength?
+    public internal(set) var supportedNoiseStrengths: Set<ANCStrength> = []
+    public internal(set) var gestureAssignments: [EarbudGestureAssignment] = []
     /// Timestamped, read-only result; never grants permissions or implies a live link.
     public internal(set) var inspection: EarbudInspection?
     public internal(set) var lastError: String?
@@ -90,5 +101,8 @@ public struct EarbudState: Equatable, Sendable {
         capabilities = snapshot.capabilities
         supportedNoiseModes = snapshot.supportedNoiseModes
         supportedEQPresets = snapshot.supportedEQPresets
+        noiseStrength = snapshot.noiseStrength
+        supportedNoiseStrengths = snapshot.supportedNoiseStrengths
+        gestureAssignments = snapshot.gestureAssignments
     }
 }

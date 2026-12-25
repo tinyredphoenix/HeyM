@@ -10,11 +10,11 @@ public final class EarbudStore: ObservableObject {
 
     private enum Outcome {
         case live(EarbudSnapshot)
-        case inspection(EarbudInspection)
+        case inspection(EarbudInspection, EarbudSnapshot?)
     }
 
     private enum Request {
-        case connect, refresh, noise(NoiseMode), eq(EQPreset)
+        case connect, refresh, noise(NoiseMode), strength(ANCStrength), eq(EQPreset)
     }
 
     private final class Pending {
@@ -64,6 +64,16 @@ public final class EarbudStore: ObservableObject {
             return
         }
         await run(.noise(mode))
+    }
+
+    public func setNoiseStrength(_ strength: ANCStrength) async {
+        guard connected() else { return }
+        guard state.noiseMode == .cancellation, state.supportedNoiseStrengths.contains(strength),
+              transport is any EarbudStrengthTransport else {
+            state.lastError = EarbudTransportError.unsupported.localizedDescription
+            return
+        }
+        await run(.strength(strength))
     }
 
     public func setEQPreset(_ preset: EQPreset) async {
@@ -119,13 +129,19 @@ public final class EarbudStore: ObservableObject {
                         let outcome: Outcome
                         switch request {
                         case .connect:
-                            if let inspector = transport as? any EarbudInspectionTransport {
-                                outcome = .inspection(try await inspector.inspect())
+                            if let prober = transport as? any EarbudProbingTransport {
+                                let result = try await prober.probe()
+                                outcome = .inspection(result.inspection, result.snapshot)
+                            } else if let inspector = transport as? any EarbudInspectionTransport {
+                                outcome = .inspection(try await inspector.inspect(), nil)
                             } else {
                                 outcome = .live(try await transport.connect())
                             }
                         case .refresh: outcome = .live(try await transport.refresh())
                         case .noise(let value): outcome = .live(try await transport.setNoiseMode(value))
+                        case .strength(let value):
+                            guard let writer = transport as? any EarbudStrengthTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await writer.setNoiseStrength(value))
                         case .eq(let value): outcome = .live(try await transport.setEQPreset(value))
                         }
                         self?.finish(id, .success(outcome))
@@ -150,14 +166,17 @@ public final class EarbudStore: ObservableObject {
         active.worker?.cancel()
         active.timeout?.cancel()
         switch result {
-        case .success(.inspection(let report)):
-            var observed = EarbudState()
+        case .success(.inspection(let report, let snapshot)):
+            var observed = snapshot.map { EarbudState(verified: $0) } ?? EarbudState()
             observed.inspection = report
             state = observed
         case .success(.live(let snapshot)):
             var latest = EarbudState(verified: snapshot)
+            latest.inspection = state.inspection
             switch active.request {
             case .noise(let expected) where snapshot.noiseMode != expected:
+                latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
+            case .strength(let expected) where snapshot.noiseStrength != expected || snapshot.noiseMode != .cancellation:
                 latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
             case .eq(let expected) where snapshot.eqPreset != expected:
                 latest.lastError = EarbudTransportError.notConfirmed.localizedDescription

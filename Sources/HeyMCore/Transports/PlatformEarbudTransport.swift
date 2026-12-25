@@ -18,7 +18,9 @@ public final class PlatformEarbudTransport: EarbudTransport {
     private var macSession: MacEarbudSession?
     private var actionID: UUID?
     #elseif os(iOS)
+    var onInvalidation: (@MainActor (Error) -> Void)?
     private var currentScan: IOSGattInspection?
+    private var actionID: UUID?
     #endif
 
     public init() {}
@@ -46,7 +48,9 @@ public final class PlatformEarbudTransport: EarbudTransport {
             throw error
         }
         #elseif os(iOS)
-        throw DiscoveryIssue.noVerifiedControl // iOS uses the separate read-only inspection entry point.
+        let result = try await probe()
+        guard let snapshot = result.snapshot else { throw DiscoveryIssue.noVerifiedControl }
+        return snapshot
         #else
         throw DiscoveryIssue.unsupported
         #endif
@@ -55,6 +59,8 @@ public final class PlatformEarbudTransport: EarbudTransport {
     public func refresh() async throws -> EarbudSnapshot {
         #if os(macOS)
         return try await onMac { try await $0.refresh() }
+        #elseif os(iOS)
+        return try await onIOS { try await $0.refresh() }
         #else
         throw DiscoveryIssue.noVerifiedControl
         #endif
@@ -63,6 +69,8 @@ public final class PlatformEarbudTransport: EarbudTransport {
     public func setNoiseMode(_ mode: NoiseMode) async throws -> EarbudSnapshot {
         #if os(macOS)
         return try await onMac { try await $0.setNoise(mode) }
+        #elseif os(iOS)
+        return try await onIOS { try await $0.setNoise(mode) }
         #else
         throw DiscoveryIssue.noVerifiedControl
         #endif
@@ -71,6 +79,8 @@ public final class PlatformEarbudTransport: EarbudTransport {
     public func setEQPreset(_ preset: EQPreset) async throws -> EarbudSnapshot {
         #if os(macOS)
         return try await onMac { try await $0.setEQ(preset) }
+        #elseif os(iOS)
+        return try await onIOS { try await $0.setEQ(preset) }
         #else
         throw DiscoveryIssue.noVerifiedControl
         #endif
@@ -100,6 +110,7 @@ public final class PlatformEarbudTransport: EarbudTransport {
         #elseif os(iOS)
         currentScan?.cancel()
         currentScan = nil
+        actionID = nil
         #endif
     }
 }
@@ -107,18 +118,43 @@ public final class PlatformEarbudTransport: EarbudTransport {
 #if os(macOS)
 extension PlatformEarbudTransport: EarbudSessionMonitoring {}
 #elseif os(iOS)
-extension PlatformEarbudTransport: EarbudInspectionTransport {
-    func inspect() async throws -> EarbudInspection {
+extension PlatformEarbudTransport: EarbudSessionMonitoring, EarbudProbingTransport, EarbudStrengthTransport {
+    func probe() async throws -> EarbudInspectionConnection {
         try Task.checkCancellation()
-        guard currentScan == nil else { throw DiscoveryIssue.inProgress }
+        guard currentScan == nil, actionID == nil else { throw DiscoveryIssue.inProgress }
         let scan = IOSGattInspection()
         currentScan = scan
-        defer { if currentScan === scan { currentScan = nil } }
+        scan.onUnexpectedClose = { [weak self, weak scan] error in
+            guard let self, let scan, self.currentScan === scan else { return }
+            self.currentScan = nil
+            self.onInvalidation?(error)
+        }
+        do {
+            let result = try await onIOS { try await $0.run() }
+            if result.snapshot == nil, currentScan === scan { currentScan = nil }
+            return result
+        } catch {
+            scan.cancel()
+            if currentScan === scan { currentScan = nil }
+            throw error
+        }
+    }
+
+    func setNoiseStrength(_ strength: ANCStrength) async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.setStrength(strength) }
+    }
+
+    private func onIOS<T>(_ action: @MainActor (IOSGattInspection) async throws -> T) async throws -> T {
+        guard let session = currentScan else { throw EarbudTransportError.notConnected }
+        guard actionID == nil else { throw DiscoveryIssue.inProgress }
+        let id = UUID()
+        actionID = id
+        defer { if actionID == id { actionID = nil } }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await scan.run()
+            return try await action(session)
         } onCancel: {
-            Task { @MainActor in scan.cancel() }
+            Task { @MainActor in session.cancel() }
         }
     }
 }

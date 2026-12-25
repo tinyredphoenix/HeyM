@@ -5,6 +5,13 @@ public struct EarbudInspection: Equatable, Sendable {
     public enum ControlService: Sendable {
         case notChecked, notVisible, ambiguous, incomplete, channelsPresent
     }
+    public enum VendorProbe: Sendable {
+        case notAttempted, unavailable, noResponse, differentModel, verified
+    }
+    public let vendorProbe: VendorProbe
+    public let vendorBattery: BatteryState?
+    public let observedNoiseMode: NoiseMode?
+    public let observedEQPreset: EQPreset?
     public let deviceName: String?
     public let controlService: ControlService
     /// The standard GATT Battery Level is a single device reading, never a guessed part.
@@ -13,12 +20,17 @@ public struct EarbudInspection: Equatable, Sendable {
     public let checkedAt: Date
 
     init(deviceName: String?, controlService: ControlService, batteryPercent: Int?,
-         firmwareRevision: String?, checkedAt: Date = Date()) {
+         firmwareRevision: String?, checkedAt: Date = Date(),
+         vendorProbe: VendorProbe = .notAttempted, vendorSnapshot: EarbudSnapshot? = nil) {
         self.deviceName = deviceName
         self.controlService = controlService
         self.batteryPercent = batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil }
         self.firmwareRevision = firmwareRevision
         self.checkedAt = checkedAt
+        self.vendorProbe = vendorProbe
+        self.vendorBattery = vendorSnapshot.flatMap { $0.capabilities.contains(.battery) ? $0.battery : nil }
+        self.observedNoiseMode = vendorSnapshot?.noiseMode
+        self.observedEQPreset = vendorSnapshot?.eqPreset
     }
 }
 
@@ -42,6 +54,19 @@ enum InspectionReading {
 
 @MainActor protocol EarbudInspectionTransport: EarbudTransport {
     func inspect() async throws -> EarbudInspection
+}
+
+struct EarbudInspectionConnection: Sendable {
+    let inspection: EarbudInspection
+    let snapshot: EarbudSnapshot?
+}
+
+@MainActor protocol EarbudProbingTransport: EarbudTransport {
+    func probe() async throws -> EarbudInspectionConnection
+}
+
+@MainActor protocol EarbudStrengthTransport: EarbudTransport {
+    func setNoiseStrength(_ strength: ANCStrength) async throws -> EarbudSnapshot
 }
 
 @MainActor protocol EarbudSessionMonitoring: AnyObject {
