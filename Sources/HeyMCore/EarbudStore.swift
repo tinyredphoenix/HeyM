@@ -15,6 +15,7 @@ public final class EarbudStore: ObservableObject {
 
     private enum Request {
         case connect, refresh, noise(NoiseMode), strength(ANCStrength), eq(EQPreset)
+        case toggle(Air5ProToggle, Bool), customEQ(UInt8, [Int]), gesture(String, String), fit, locator
     }
 
     private final class Pending {
@@ -85,7 +86,83 @@ public final class EarbudStore: ObservableObject {
         await run(.eq(preset))
     }
 
+    public func setAir5ProToggle(_ feature: Air5ProToggle, enabled: Bool) async {
+        guard connected() else { return }
+        guard state.air5ProToggles[feature] != nil, transport is any EarbudAir5ProFeatureTransport else {
+            state.lastError = EarbudTransportError.unsupported.localizedDescription
+            return
+        }
+        await run(.toggle(feature, enabled))
+    }
+
+    public func setCustomEqualizer(_ id: UInt8, gains: [Int]) async {
+        guard connected() else { return }
+        guard let profile = state.customEqualizers.first(where: { $0.id == id }),
+              Air5ProFeatureWire.customPayload(profile, gains: gains) != nil,
+              transport is any EarbudAir5ProFeatureTransport else {
+            state.lastError = EarbudTransportError.unsupported.localizedDescription
+            return
+        }
+        await run(.customEQ(id, gains))
+    }
+
+    public func setGestureAssignment(_ id: String, action: String) async {
+        guard connected() else { return }
+        guard state.gestureAssignments.first(where: { $0.id == id })?.availableActions.contains(action) == true,
+              transport is any EarbudAir5ProFeatureTransport else {
+            state.lastError = EarbudTransportError.unsupported.localizedDescription
+            return
+        }
+        await run(.gesture(id, action))
+    }
+
+    public func runFitTest() async {
+        guard connected() else { return }
+        guard state.fitTestAvailable, transport is any EarbudAir5ProFeatureTransport else {
+            state.lastError = EarbudTransportError.unsupported.localizedDescription
+            return
+        }
+        await run(.fit)
+    }
+
+    public func cancelFitTest() async {
+        guard let current = pending, case .fit = current.request else { return }
+        (transport as? any EarbudAir5ProFeatureTransport)?.cancelFitTest()
+    }
+
+    public func runLocator(confirmedOutOfEar: Bool) async {
+        guard connected() else { return }
+        guard confirmedOutOfEar, state.locatorAvailable, state.locatorReady,
+              transport is any EarbudAir5ProFeatureTransport else {
+            state.lastError = IOSAir5ProIssue.removeEarbuds.localizedDescription
+            return
+        }
+        await run(.locator)
+    }
+
+    public func stopLocator() async {
+        guard let current = pending, case .locator = current.request else { return }
+        (transport as? any EarbudAir5ProFeatureTransport)?.stopLocator()
+    }
+
+    private func cancelDeviceTest(_ request: Request) -> Bool {
+        guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { return false }
+        switch request {
+        case .fit: adapter.cancelFitTest(); return true
+        case .locator: adapter.stopLocator(); return true
+        default: return false
+        }
+    }
+
     public func disconnect() async {
+        if let current = pending, cancelDeviceTest(current.request) {
+            // Allow the explicit user-requested fit/locator stop to run
+            // before releasing a still-available settings connection.
+            for _ in 0..<260 {
+                guard pending?.id == current.id else { break }
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { break }
+            }
+        }
         if let current = pending {
             finish(current.id, .failure(CancellationError()))
         } else {
@@ -143,20 +220,46 @@ public final class EarbudStore: ObservableObject {
                             guard let writer = transport as? any EarbudStrengthTransport else { throw EarbudTransportError.unsupported }
                             outcome = .live(try await writer.setNoiseStrength(value))
                         case .eq(let value): outcome = .live(try await transport.setEQPreset(value))
+                        case .toggle(let feature, let value):
+                            guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await adapter.setAir5ProToggle(feature, enabled: value))
+                        case .customEQ(let id, let gains):
+                            guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await adapter.setCustomEqualizer(id, gains: gains))
+                        case .gesture(let id, let action):
+                            guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await adapter.setGestureAssignment(id, action: action))
+                        case .fit:
+                            guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await adapter.runFitTest())
+                        case .locator:
+                            guard let adapter = transport as? any EarbudAir5ProFeatureTransport else { throw EarbudTransportError.unsupported }
+                            outcome = .live(try await adapter.runLocator(confirmedOutOfEar: true))
                         }
                         self?.finish(id, .success(outcome))
                     } catch {
                         self?.finish(id, .failure(error))
                     }
                 }
-                active.timeout = Task { @MainActor [weak self, timeoutNanoseconds] in
-                    do { try await Task.sleep(nanoseconds: timeoutNanoseconds) }
+                // The iOS production probe may traverse several endpoint and
+                // feature reads; the fit test itself may wait 15 seconds.
+                // Other transports and deterministic timeout tests are unchanged.
+                var limit = timeoutNanoseconds
+                #if os(iOS)
+                if transport is PlatformEarbudTransport { limit = max(limit, 60_000_000_000) }
+                #endif
+                active.timeout = Task { @MainActor [weak self, limit] in
+                    do { try await Task.sleep(nanoseconds: limit) }
                     catch { return }
                     self?.finish(id, .failure(EarbudTransportError.timeout))
                 }
             }
         }, onCancel: { [weak self] in
-            Task { @MainActor in self?.finish(id, .failure(CancellationError())) }
+            Task { @MainActor in
+                guard let self, let active = self.pending, active.id == id else { return }
+                // Keep a device test worker alive long enough to send stop.
+                if !self.cancelDeviceTest(active.request) { self.finish(id, .failure(CancellationError())) }
+            }
         })
     }
 
@@ -179,6 +282,12 @@ public final class EarbudStore: ObservableObject {
             case .strength(let expected) where snapshot.noiseStrength != expected || snapshot.noiseMode != .cancellation:
                 latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
             case .eq(let expected) where snapshot.eqPreset != expected:
+                latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
+            case .toggle(let feature, let expected) where snapshot.air5ProToggles[feature] != expected:
+                latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
+            case .customEQ(let id, let gains) where !snapshot.customEqualizers.contains(where: { $0.id == id && $0.selected && $0.bands.map(\.gain) == gains }):
+                latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
+            case .gesture(let id, let action) where snapshot.gestureAssignments.first(where: { $0.id == id })?.action != action:
                 latest.lastError = EarbudTransportError.notConfirmed.localizedDescription
             default: break
             }

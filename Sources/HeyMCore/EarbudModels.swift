@@ -54,13 +54,22 @@ public struct EarbudSnapshot: Equatable, Sendable {
     public let noiseStrength: ANCStrength?
     public let supportedNoiseStrengths: Set<ANCStrength>
     public let gestureAssignments: [EarbudGestureAssignment]
+    public let air5ProToggles: [Air5ProToggle: Bool]
+    public let customEqualizers: [EarbudCustomEQ]
+    public let fitTestAvailable: Bool
+    public let fitTestResult: EarbudFitResult?
+    public let locatorAvailable: Bool
+    public let locatorReady: Bool
 
     public init(deviceName: String? = nil, battery: BatteryState = .init(),
                 noiseMode: NoiseMode? = nil, eqPreset: EQPreset? = nil,
                 capabilities: Set<Capability> = [], supportedNoiseModes: Set<NoiseMode> = [],
                 supportedEQPresets: Set<EQPreset> = [],
                 noiseStrength: ANCStrength? = nil, supportedNoiseStrengths: Set<ANCStrength> = [],
-                gestureAssignments: [EarbudGestureAssignment] = []) {
+                gestureAssignments: [EarbudGestureAssignment] = [],
+                air5ProToggles: [Air5ProToggle: Bool] = [:], customEqualizers: [EarbudCustomEQ] = [],
+                fitTestAvailable: Bool = false, fitTestResult: EarbudFitResult? = nil,
+                locatorAvailable: Bool = false, locatorReady: Bool = false) {
         self.deviceName = deviceName
         self.battery = capabilities.contains(.battery) ? battery : .init()
         self.capabilities = capabilities
@@ -71,6 +80,12 @@ public struct EarbudSnapshot: Equatable, Sendable {
         self.noiseStrength = self.noiseMode == .cancellation ? noiseStrength : nil
         self.supportedNoiseStrengths = capabilities.contains(.noiseControl) ? supportedNoiseStrengths : []
         self.gestureAssignments = gestureAssignments
+        self.air5ProToggles = air5ProToggles
+        self.customEqualizers = customEqualizers
+        self.fitTestAvailable = fitTestAvailable
+        self.fitTestResult = fitTestResult
+        self.locatorAvailable = locatorAvailable
+        self.locatorReady = locatorAvailable && locatorReady
     }
 }
 
@@ -86,6 +101,12 @@ public struct EarbudState: Equatable, Sendable {
     public internal(set) var noiseStrength: ANCStrength?
     public internal(set) var supportedNoiseStrengths: Set<ANCStrength> = []
     public internal(set) var gestureAssignments: [EarbudGestureAssignment] = []
+    public internal(set) var air5ProToggles: [Air5ProToggle: Bool] = [:]
+    public internal(set) var customEqualizers: [EarbudCustomEQ] = []
+    public internal(set) var fitTestAvailable = false
+    public internal(set) var fitTestResult: EarbudFitResult?
+    public internal(set) var locatorAvailable = false
+    public internal(set) var locatorReady = false
     /// Timestamped, read-only result; never grants permissions or implies a live link.
     public internal(set) var inspection: EarbudInspection?
     public internal(set) var lastError: String?
@@ -104,5 +125,11 @@ public struct EarbudState: Equatable, Sendable {
         noiseStrength = snapshot.noiseStrength
         supportedNoiseStrengths = snapshot.supportedNoiseStrengths
         gestureAssignments = snapshot.gestureAssignments
+        air5ProToggles = snapshot.air5ProToggles
+        customEqualizers = snapshot.customEqualizers
+        fitTestAvailable = snapshot.fitTestAvailable
+        fitTestResult = snapshot.fitTestResult
+        locatorAvailable = snapshot.locatorAvailable
+        locatorReady = snapshot.locatorReady
     }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# No hardware access, account, credentials, or simulated earbud results.
+# No hardware access, account or credentials. Connected previews use only
+# explicitly labelled synthetic data from the Simulator-only fixture.
 set -euo pipefail
 : "${RUNNER_TEMP:?GitHub runner required}"
 bundle=io.github.tinyredphoenix.HeyM
@@ -28,7 +29,8 @@ xcrun simctl get_app_container "$device" "$bundle" app >/dev/null
 # Return failure if HeyM crashed before we could capture its first screen.
 launch_and_capture() {
   local name="$1" launched pid
-  launched="$(xcrun simctl launch --terminate-running-process "$device" "$bundle")"
+  shift
+  launched="$(xcrun simctl launch --terminate-running-process "$device" "$bundle" "$@")"
   pid="${launched##*: }"
   [[ "$pid" =~ ^[0-9]+$ ]]
   sleep 3
@@ -43,5 +45,23 @@ xcrun simctl ui "$device" appearance dark
 launch_and_capture iPhone-dark
 xcrun simctl ui "$device" content_size accessibility-extra-large
 launch_and_capture iPhone-dark-large-type
+
+# Capture the connected UI for visual review as well as its real disconnected
+# launch above. These arguments exist only in the Simulator target; the fixture
+# must display a synthetic-data banner and provides no real earbud writes.
+xcrun simctl ui "$device" content_size large
+xcrun simctl ui "$device" appearance light
+launch_and_capture iPhone-fixture-dashboard-light --heym-ui-fixture
+for page in features customEqualizer curve spatialAudio dynamicAudio gestures fitTest gameMode \
+            dualConnection wearDetection bassEnhancement smartVolume adaptiveVolume \
+            microphoneDiagnostics locator deviceInformation; do
+  launch_and_capture "iPhone-fixture-$page-light" --heym-ui-fixture "--heym-ui-page=$page"
+done
+xcrun simctl ui "$device" appearance dark
+launch_and_capture iPhone-fixture-dashboard-dark --heym-ui-fixture
+launch_and_capture iPhone-fixture-curve-dark --heym-ui-fixture --heym-ui-page=curve
+xcrun simctl ui "$device" content_size accessibility-extra-large
+launch_and_capture iPhone-fixture-dashboard-dark-large-type --heym-ui-fixture
+launch_and_capture iPhone-fixture-fitTest-dark-large-type --heym-ui-fixture --heym-ui-page=fitTest
 xcrun simctl terminate "$device" "$bundle"
-echo 'Packaged Simulator app installed and launched in light, dark, and larger text modes.'
+echo 'Packaged Simulator app launched in light, dark and larger text modes. Captured disconnected and labelled synthetic connected feature previews; no hardware compatibility asserted.'

@@ -12,6 +12,8 @@ public struct EarbudInspection: Equatable, Sendable {
     public let vendorBattery: BatteryState?
     public let observedNoiseMode: NoiseMode?
     public let observedEQPreset: EQPreset?
+    public let serviceInventory: [EarbudGattService]
+    public let controlDetail: String?
     public let deviceName: String?
     public let controlService: ControlService
     /// The standard GATT Battery Level is a single device reading, never a guessed part.
@@ -21,7 +23,8 @@ public struct EarbudInspection: Equatable, Sendable {
 
     init(deviceName: String?, controlService: ControlService, batteryPercent: Int?,
          firmwareRevision: String?, checkedAt: Date = Date(),
-         vendorProbe: VendorProbe = .notAttempted, vendorSnapshot: EarbudSnapshot? = nil) {
+         vendorProbe: VendorProbe = .notAttempted, vendorSnapshot: EarbudSnapshot? = nil,
+         serviceInventory: [EarbudGattService] = [], controlDetail: String? = nil) {
         self.deviceName = deviceName
         self.controlService = controlService
         self.batteryPercent = batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil }
@@ -31,6 +34,8 @@ public struct EarbudInspection: Equatable, Sendable {
         self.vendorBattery = vendorSnapshot.flatMap { $0.capabilities.contains(.battery) ? $0.battery : nil }
         self.observedNoiseMode = vendorSnapshot?.noiseMode
         self.observedEQPreset = vendorSnapshot?.eqPreset
+        self.serviceInventory = serviceInventory
+        self.controlDetail = controlDetail
     }
 }
 
@@ -67,6 +72,16 @@ struct EarbudInspectionConnection: Sendable {
 
 @MainActor protocol EarbudStrengthTransport: EarbudTransport {
     func setNoiseStrength(_ strength: ANCStrength) async throws -> EarbudSnapshot
+}
+
+@MainActor protocol EarbudAir5ProFeatureTransport: EarbudTransport {
+    func setAir5ProToggle(_ feature: Air5ProToggle, enabled: Bool) async throws -> EarbudSnapshot
+    func setCustomEqualizer(_ id: UInt8, gains: [Int]) async throws -> EarbudSnapshot
+    func setGestureAssignment(_ id: String, action: String) async throws -> EarbudSnapshot
+    func runFitTest() async throws -> EarbudSnapshot
+    func cancelFitTest()
+    func runLocator(confirmedOutOfEar: Bool) async throws -> EarbudSnapshot
+    func stopLocator()
 }
 
 @MainActor protocol EarbudSessionMonitoring: AnyObject {

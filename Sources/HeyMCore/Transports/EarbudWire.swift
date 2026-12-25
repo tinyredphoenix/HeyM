@@ -6,6 +6,10 @@ enum EarbudRequest: Equatable {
     case capabilities, productID, battery, readNoise, readEQ
     case air5ProNoise(NoiseMode), air5ProEQ(EQPreset)
     case readGestures, iOSNoise(IOSAir5ProNoise)
+    case readSwitches([Air5ProToggle]), setSwitch(Air5ProToggle, Bool)
+    case readSpatial, setSpatial(Bool), readCustomEQ, setCustomEQ(EarbudCustomEQ, [Int])
+    case setGesture(EarbudGestureAssignment, String)
+    case offeredEvents, subscribeFit(Bool), fitTest(Bool), readWear, locator(Bool)
 
     var command: UInt16 {
         switch self {
@@ -16,6 +20,18 @@ enum EarbudRequest: Equatable {
         case .readEQ: return 0x010F
         case .readGestures: return 0x0108
         case .iOSNoise: return 0x0404
+        case .readSwitches: return 0x010D
+        case .setSwitch: return 0x0403
+        case .readSpatial: return 0x012A
+        case .setSpatial: return 0x0422
+        case .readCustomEQ: return 0x0122
+        case .setCustomEQ: return 0x0418
+        case .setGesture: return 0x0401
+        case .offeredEvents: return 0x0200
+        case .subscribeFit(let multi): return multi ? 0x0205 : 0x0201
+        case .fitTest: return 0x0405
+        case .readWear: return 0x0109
+        case .locator: return 0x0400
         case .air5ProNoise: return 0x0404
         case .air5ProEQ: return 0x0406
         }
@@ -25,7 +41,19 @@ enum EarbudRequest: Equatable {
         guard sequence != 0xFF else { throw EarbudTransportError.unsupported }
         let bytes: [UInt8]
         switch self {
-        case .capabilities, .productID, .battery, .readEQ, .readGestures: bytes = []
+        case .capabilities, .productID, .battery, .readEQ, .readGestures, .readSpatial, .readCustomEQ, .offeredEvents, .readWear: bytes = []
+        case .readSwitches(let features):
+            guard !features.isEmpty, features.count <= 8, Set(features).count == features.count else { throw EarbudTransportError.unsupported }
+            bytes = [UInt8(features.count)] + features.map(\.featureID)
+        case .setSwitch(let feature, let enabled): bytes = [feature.featureID, enabled ? 1 : 0]
+        case .setSpatial(let enabled), .fitTest(let enabled), .locator(let enabled): bytes = [enabled ? 1 : 0]
+        case .setCustomEQ(let profile, let gains):
+            guard let payload = Air5ProFeatureWire.customPayload(profile, gains: gains) else { throw EarbudTransportError.unsupported }
+            bytes = payload
+        case .subscribeFit(let multi): bytes = multi ? [1, 4] : [4]
+        case .setGesture(let row, let action):
+            guard let payload = IOSAir5ProGestures.writePayload(row: row, action: action) else { throw EarbudTransportError.unsupported }
+            bytes = payload
         case .iOSNoise(let value): bytes = value.payload
         case .readNoise: bytes = [1, 1]
         case .air5ProNoise(let mode):
@@ -44,6 +72,8 @@ enum EarbudRequest: Equatable {
             case .vocals: bytes = [2]
             }
         }
+        // Ordinary control payloads remain bounded to one short protocol frame.
+        guard bytes.count <= 120 else { throw EarbudTransportError.unsupported }
         return [0xAA, UInt8(7 + bytes.count), 0, 0, UInt8(truncatingIfNeeded: command),
                 UInt8(command >> 8), sequence, UInt8(bytes.count), 0] + bytes
     }
@@ -56,14 +86,35 @@ struct EarbudReply: Equatable {
 }
 
 /// Bounded byte-stream decoder. Arbitrary RFCOMM chunks can contain partial
-/// or multiple frames. Ignore protocol-level fragments and unsolicited pushes;
+/// or multiple frames. macOS defaults to ignoring protocol-level fragments and unsolicited pushes;
 /// ordinary capability/identity/settings replies fit a single small frame.
 struct EarbudFrameDecoder {
     private var buffer: [UInt8] = []
+    private var fragmented: [UInt8] = []
+    private var nextFragment: Int?
+    var includeFitEvents = false
+    var includeFragmentedReplies = false
+
+    init(includeFitEvents: Bool = false, includeFragmentedReplies: Bool = false) {
+        self.includeFitEvents = includeFitEvents
+        self.includeFragmentedReplies = includeFragmentedReplies
+    }
+
+    private func packet(_ body: [UInt8]) throws -> EarbudReply? {
+        guard body.count >= 5 else { throw EarbudTransportError.notConfirmed }
+        let payloadLength = Int(body[3]) | Int(body[4]) << 8
+        guard payloadLength == body.count - 5 else { throw EarbudTransportError.notConfirmed }
+        let cmd = UInt16(body[0]) | UInt16(body[1]) << 8
+        let seq = body[2]
+        if (cmd & 0x8000 != 0 && seq != 0xFF) || (includeFitEvents && (cmd == 0x0204 || cmd == 0x8202)) {
+            return .init(command: cmd, sequence: seq, payload: Array(body.dropFirst(5)))
+        }
+        return nil
+    }
 
     mutating func append(_ data: Data) throws -> [EarbudReply] {
         guard data.count <= 4096, buffer.count + data.count <= 6144 else {
-            buffer.removeAll(); throw EarbudTransportError.notConfirmed
+            buffer.removeAll(); fragmented.removeAll(); nextFragment = nil; throw EarbudTransportError.notConfirmed
         }
         buffer.append(contentsOf: data)
         var replies: [EarbudReply] = [], pos = 0
@@ -81,14 +132,42 @@ struct EarbudFrameDecoder {
             let end = header + length
             guard end <= buffer.count else { break }
             defer { pos = end }
-            guard buffer[header] == 0, buffer[header + 1] == 0 else { continue }
-            guard length >= 7 else { throw EarbudTransportError.notConfirmed }
-            let payloadLength = Int(buffer[header + 5]) | (Int(buffer[header + 6]) << 8)
-            guard payloadLength == length - 7 else { throw EarbudTransportError.notConfirmed }
-            let cmd = UInt16(buffer[header + 2]) | (UInt16(buffer[header + 3]) << 8)
-            let seq = buffer[header + 4]
-            if cmd & 0x8000 != 0 && seq != 0xFF {
-                replies.append(.init(command: cmd, sequence: seq, payload: Array(buffer[(header + 7)..<end])))
+            let kind = buffer[header]
+            guard buffer[header + 1] == 0 else { continue }
+            if kind == 0 {
+                // A complete packet is independent; it cannot finish a
+                // previously interrupted fragment chain.
+                fragmented.removeAll(); nextFragment = nil
+                guard length >= 7 else { throw EarbudTransportError.notConfirmed }
+                if let reply = try packet(Array(buffer[(header + 2)..<end])) { replies.append(reply) }
+            } else if includeFragmentedReplies {
+                // Supplied APK TLV wrapper uses start(1), continuation(2),
+                // end(3), a frame sequence number, then inner-packet bytes.
+                // Strictly require ordered bounded chain, exact inner packet
+                // length, and ordinary request/reply matching before use.
+                guard (1...3).contains(kind), length >= 4 else {
+                    fragmented.removeAll(); nextFragment = nil
+                    throw EarbudTransportError.notConfirmed
+                }
+                let frameSequence = Int(buffer[header + 2])
+                let chunk = Array(buffer[(header + 3)..<end])
+                if kind == 1 {
+                    guard frameSequence == 0 else { throw EarbudTransportError.notConfirmed }
+                    fragmented = chunk
+                    nextFragment = 1
+                } else {
+                    guard let expected = nextFragment, expected == frameSequence,
+                          expected <= 32, fragmented.count + chunk.count <= 2046 else {
+                        fragmented.removeAll(); nextFragment = nil
+                        throw EarbudTransportError.notConfirmed
+                    }
+                    fragmented += chunk
+                    if kind == 3 {
+                        let body = fragmented
+                        fragmented.removeAll(); nextFragment = nil
+                        if let reply = try packet(body) { replies.append(reply) }
+                    } else { nextFragment = expected + 1 }
+                }
             }
         }
         if pos > 0 { buffer.removeFirst(pos) }

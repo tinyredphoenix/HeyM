@@ -21,6 +21,7 @@ public final class PlatformEarbudTransport: EarbudTransport {
     var onInvalidation: (@MainActor (Error) -> Void)?
     private var currentScan: IOSGattInspection?
     private var actionID: UUID?
+    private var pendingLocatorRecovery: UUID?
     #endif
 
     public init() {}
@@ -108,7 +109,10 @@ public final class PlatformEarbudTransport: EarbudTransport {
         macSession = nil
         actionID = nil
         #elseif os(iOS)
-        currentScan?.cancel()
+        if let currentScan {
+            currentScan.cancel()
+            pendingLocatorRecovery = currentScan.unconfirmedLocatorEndpoint ?? currentScan.pendingRecoveryEndpoint
+        }
         currentScan = nil
         actionID = nil
         #endif
@@ -118,23 +122,27 @@ public final class PlatformEarbudTransport: EarbudTransport {
 #if os(macOS)
 extension PlatformEarbudTransport: EarbudSessionMonitoring {}
 #elseif os(iOS)
-extension PlatformEarbudTransport: EarbudSessionMonitoring, EarbudProbingTransport, EarbudStrengthTransport {
+extension PlatformEarbudTransport: EarbudSessionMonitoring, EarbudProbingTransport, EarbudStrengthTransport, EarbudAir5ProFeatureTransport {
     func probe() async throws -> EarbudInspectionConnection {
         try Task.checkCancellation()
         guard currentScan == nil, actionID == nil else { throw DiscoveryIssue.inProgress }
         let scan = IOSGattInspection()
+        scan.pendingRecoveryEndpoint = pendingLocatorRecovery
         currentScan = scan
         scan.onUnexpectedClose = { [weak self, weak scan] error in
             guard let self, let scan, self.currentScan === scan else { return }
+            self.pendingLocatorRecovery = scan.unconfirmedLocatorEndpoint ?? scan.pendingRecoveryEndpoint
             self.currentScan = nil
             self.onInvalidation?(error)
         }
         do {
             let result = try await onIOS { try await $0.run() }
+            pendingLocatorRecovery = scan.unconfirmedLocatorEndpoint ?? scan.pendingRecoveryEndpoint
             if result.snapshot == nil, currentScan === scan { currentScan = nil }
             return result
         } catch {
             scan.cancel()
+            pendingLocatorRecovery = scan.unconfirmedLocatorEndpoint ?? scan.pendingRecoveryEndpoint
             if currentScan === scan { currentScan = nil }
             throw error
         }
@@ -143,6 +151,30 @@ extension PlatformEarbudTransport: EarbudSessionMonitoring, EarbudProbingTranspo
     func setNoiseStrength(_ strength: ANCStrength) async throws -> EarbudSnapshot {
         try await onIOS { try await $0.setStrength(strength) }
     }
+
+    func setAir5ProToggle(_ feature: Air5ProToggle, enabled: Bool) async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.setToggle(feature, enabled: enabled) }
+    }
+
+    func setCustomEqualizer(_ id: UInt8, gains: [Int]) async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.setCustomEQ(id, gains: gains) }
+    }
+
+    func setGestureAssignment(_ id: String, action: String) async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.setGesture(id, action: action) }
+    }
+
+    func runFitTest() async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.runFitTest() }
+    }
+
+    func cancelFitTest() { currentScan?.cancelFitTest() }
+
+    func runLocator(confirmedOutOfEar: Bool) async throws -> EarbudSnapshot {
+        try await onIOS { try await $0.runLocator(confirmedOutOfEar: confirmedOutOfEar) }
+    }
+
+    func stopLocator() { currentScan?.stopLocator() }
 
     private func onIOS<T>(_ action: @MainActor (IOSGattInspection) async throws -> T) async throws -> T {
         guard let session = currentScan else { throw EarbudTransportError.notConnected }

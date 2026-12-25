@@ -30,6 +30,7 @@ private final class FixturePipe {
             if !ignoreWrites { eq = [preset == .balanced ? 0 : preset == .bass ? 1 : 2] }
             return []
         case .air5ProNoise: XCTFail("Never issue the Mac-only noise setter"); return []
+        default: throw IOSAir5ProIssue.rejected
         }
     }
 }
