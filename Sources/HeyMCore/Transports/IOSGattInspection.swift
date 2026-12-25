@@ -253,7 +253,9 @@ final class IOSGattInspection: NSObject, CBCentralManagerDelegate, CBPeripheralD
             waiting = .init(command: request.command, sequence: requestSequence, continuation: continuation)
             commandTimer = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
-                guard let self, let operation = self.waiting else { return }
+                // A retired timer may resume just as a newer request starts.
+                guard !Task.isCancelled, let self, let operation = self.waiting,
+                      operation.sequence == requestSequence else { return }
                 // An optional query may be ignored. If ATT already confirmed
                 // the write, retire this unique sequence and let the profile
                 // omit that one reading. Without the write callback we must
